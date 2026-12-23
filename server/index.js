@@ -7,6 +7,7 @@ const pkg = require("../package.json");
 const store = require("./store");
 const pipeline = require("./pipeline");
 const art = require("./art");
+const pumpfun = require("./pumpfun");
 const {
   corsMiddleware,
   securityHeaders,
@@ -39,7 +40,7 @@ const aiLimiter = createRateLimiter({
 app.use(securityHeaders);
 app.use(corsMiddleware);
 app.use(requestLogger);
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "6mb" }));
 
 if (fs.existsSync(STATIC_DIR)) {
   app.use(express.static(STATIC_DIR));
@@ -74,11 +75,11 @@ app.get("/api/stats", generalLimiter, (_req, res) => {
   const totalSec = all.reduce((sum, item) => sum + (Number(item.durationSec) || 4.8), 0);
   res.json({
     ok: true,
-    coinsLaunched: all.filter((x) => x.status === "launched").length,
+    coinsLaunched: all.filter((x) => x.status === "launched" || x.status === "live").length,
     totalDrafts: all.length,
     totalAudioMinutes: Number((totalSec / 60).toFixed(1)),
     avgLaunchSeconds: 6.4,
-    mode: process.env.VOICE_LAUNCH_MODE === "mainnet" ? "mainnet" : "preview",
+    mode: "mainnet",
   });
 });
 
@@ -244,7 +245,7 @@ function handleCreateLaunch(req, res) {
     durationSec: Number(body.durationSec) || 4.8,
     buildSec: Number(body.buildSec) || 6.4,
     creator: body.creator || null,
-    status: body.mintAddress || body.status === "launched" ? "launched" : "draft",
+    status: body.mintAddress && body.txSignature ? (body.status === "live" ? "live" : "launched") : "draft",
     audioSha256,
   });
 
@@ -447,6 +448,144 @@ app.get("/api/coins/:id/audio", generalLimiter, (req, res) => {
   }
   res.setHeader("Content-Length", size);
   return fs.createReadStream(file).pipe(res);
+});
+
+
+// 7. Pump.fun real mainnet launch endpoints (CORS-free proxy, never touches user private keys)
+app.get("/api/pumpfun/status", generalLimiter, (_req, res) => {
+  return res.json(pumpfun.getStatus());
+});
+
+app.post("/api/pumpfun/ipfs", aiLimiter, async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const result = await pumpfun.pinTokenMetadata({
+      name: body.name,
+      symbol: body.symbol || body.ticker,
+      description: body.description || body.bio,
+      twitter: body.twitter,
+      telegram: body.telegram,
+      website: body.website,
+      imageDataUrl: body.imageDataUrl,
+      imageUrl: body.imageUrl,
+      launchId: body.launchId,
+      baseUrl: getBaseUrl(req),
+    });
+    return res.status(201).json(result);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+async function handleBuildCreateTx(req, res, next) {
+  try {
+    const body = req.body || {};
+    const result = await pumpfun.buildCreateTransaction({
+      publicKey: body.publicKey || body.walletPubkey,
+      mint: body.mint || body.mintAddress,
+      name: body.name || body.tokenMetadata?.name,
+      symbol: body.symbol || body.ticker || body.tokenMetadata?.symbol,
+      uri: body.uri || body.metadataUri || body.tokenMetadata?.uri,
+      amount: body.amount,
+      slippage: body.slippage,
+      priorityFee: body.priorityFee,
+      pool: body.pool || "pump",
+    });
+    return res.json(result);
+  } catch (err) {
+    return next(err);
+  }
+}
+
+app.post("/api/pumpfun/create-tx", aiLimiter, handleBuildCreateTx);
+app.post("/api/pumpfun/build-create-tx", aiLimiter, handleBuildCreateTx);
+
+app.post("/api/pumpfun/rpc", generalLimiter, async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const method = String(body.method || "").trim();
+    const params = Array.isArray(body.params) ? body.params : [];
+    const data = await pumpfun.callSolanaRpc(method, params);
+    return res.json(data);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+app.get("/api/pumpfun/balance/:pubkey", generalLimiter, async (req, res, next) => {
+  try {
+    const result = await pumpfun.getSolBalance(req.params.pubkey);
+    return res.json(result);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+app.post("/api/pumpfun/send-tx", generalLimiter, async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const result = await pumpfun.sendSignedTransaction(body.signedTransactionBase64, {
+      skipPreflight: body.skipPreflight,
+      maxRetries: body.maxRetries,
+    });
+    return res.json(result);
+  } catch (err) {
+    if (err && err.rpcError) {
+      return res.status(err.status || 400).json({
+        ok: false,
+        error: err.message,
+        rpcError: err.rpcError,
+      });
+    }
+    return next(err);
+  }
+});
+
+app.get("/api/pumpfun/tx/:signature", generalLimiter, async (req, res, next) => {
+  try {
+    const result = await pumpfun.getTransactionStatus(req.params.signature);
+    return res.json(result);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+app.post("/api/launches/:id/confirm-launch", generalLimiter, (req, res) => {
+  const id = req.params.id;
+  const body = req.body || {};
+  const mintAddress = String(body.mintAddress || body.mint || "").trim();
+  const txSignature = String(body.txSignature || body.signature || "").trim();
+  const creatorWallet = String(body.creatorWallet || body.walletPubkey || "").trim();
+  const metadataUrl = body.metadataUri || body.metadataUrl || undefined;
+
+  if (!pipeline.isValidSolanaPubkey(mintAddress)) {
+    return res.status(400).json({ ok: false, error: "Valid base58 Solana mintAddress is required" });
+  }
+  if (!pumpfun.isValidSolanaSignature(txSignature)) {
+    return res.status(400).json({ ok: false, error: "Valid base58 Solana txSignature is required" });
+  }
+  if (!pipeline.isValidSolanaPubkey(creatorWallet)) {
+    return res.status(400).json({ ok: false, error: "Valid base58 Solana creatorWallet is required" });
+  }
+
+  const updated = store.updateLaunch(id, {
+    walletPubkey: creatorWallet,
+    mintAddress,
+    txSignature,
+    metadataUrl,
+    status: "live",
+  });
+  if (!updated) return res.status(404).json({ ok: false, error: "Launch not found" });
+
+  return res.json({
+    ok: true,
+    launch: {
+      ...updated,
+      creatorWallet,
+      pumpfunUrl: `https://pump.fun/coin/${mintAddress}`,
+      solscanUrl: `https://solscan.io/tx/${txSignature}`,
+    },
+  });
 });
 
 // 404 for unknown API routes

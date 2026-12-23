@@ -190,8 +190,11 @@ function rowToLaunch(row) {
     metadataUrl: row.metadataUrl || null,
     metadataJson: parsedMeta,
     walletPubkey: row.walletPubkey || null,
+    creatorWallet: row.walletPubkey || null,
     mintAddress: row.mintAddress || null,
     txSignature: row.txSignature || null,
+    pumpfunUrl: row.mintAddress ? `https://pump.fun/coin/${row.mintAddress}` : null,
+    solscanUrl: row.txSignature ? `https://solscan.io/tx/${row.txSignature}` : null,
     durationSec: Number(row.durationSec) || 4.8,
     buildSec: Number(row.buildSec) || 6.4,
     creator: row.creator || null,
@@ -248,7 +251,7 @@ function listLaunches({ status, limit = 50 } = {}) {
   const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
   if (db) {
     let rows;
-    if (status === "draft" || status === "launched") {
+    if (status === "draft" || status === "launched" || status === "live") {
       rows = db
         .prepare("SELECT * FROM launches WHERE status = ? ORDER BY createdAt DESC LIMIT ?")
         .all(status, safeLimit);
@@ -266,7 +269,7 @@ function listLaunches({ status, limit = 50 } = {}) {
   } catch {
     all = SEED_LAUNCHES.slice();
   }
-  if (status === "draft" || status === "launched") {
+  if (status === "draft" || status === "launched" || status === "live") {
     all = all.filter((x) => x.status === status);
   }
   return all.slice(0, safeLimit);
@@ -304,7 +307,7 @@ function addLaunch(record) {
     durationSec: Number(record.durationSec) || 4.8,
     buildSec: Number(record.buildSec) || 6.4,
     creator: record.creator || (record.walletPubkey ? `${record.walletPubkey.slice(0, 4)}…${record.walletPubkey.slice(-4)}` : null),
-    status: record.status === "launched" ? "launched" : "draft",
+    status: record.status === "live" || record.status === "launched" ? record.status : "draft",
     audioSha256: record.audioSha256 || null,
     createdAt: record.createdAt || now,
     updatedAt: now,
@@ -335,7 +338,7 @@ function updateLaunch(id, patch) {
     metadataJson: patch.metadataJson !== undefined ? patch.metadataJson : existing.metadataJson,
     pfpUrl: patch.pfpUrl !== undefined ? patch.pfpUrl : existing.pfpUrl,
     bannerUrl: patch.bannerUrl !== undefined ? patch.bannerUrl : existing.bannerUrl,
-    status: patch.status === "launched" || patch.status === "draft" ? patch.status : existing.status,
+    status: patch.status === "live" || patch.status === "launched" || patch.status === "draft" ? patch.status : existing.status,
     updatedAt: new Date().toISOString(),
   };
   if (patch.walletPubkey) {

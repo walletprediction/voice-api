@@ -382,7 +382,128 @@ async function runTests() {
           }
         }
         assert(statuses.includes(429), "expected 429 in " + JSON.stringify(statuses));
-      } finally {
+    
+    await test("GET /api/pumpfun/status returns PumpPortal local readiness", async () => {
+      const r = await fetch(`${base}/api/pumpfun/status`);
+      assert.strictEqual(r.status, 200);
+      const j = await r.json();
+      assert.strictEqual(j.ok, true);
+      assert.strictEqual(j.provider, "pumpportal-local");
+      assert.strictEqual(j.network, "mainnet-beta");
+      assert.strictEqual(j.platformFeeSol, 0);
+    });
+
+    let pfMetaUri = null;
+    await test("POST /api/pumpfun/ipfs validates inputs and pins image + Metaplex metadata", async () => {
+      const bad = await fetch(`${base}/api/pumpfun/ipfs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "OnlyName" }),
+      });
+      assert.strictEqual(bad.status, 400);
+
+      const tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+      const r = await fetch(`${base}/api/pumpfun/ipfs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Voice Test Coin",
+          symbol: "$VTEST",
+          description: "Spoken test coin for Pump.fun metadata pinning.",
+          twitter: "https://x.com/voicetestfun",
+          website: "https://sayvoice.fun",
+          imageDataUrl: tinyPng,
+          launchId: createdId,
+        }),
+      });
+      assert.strictEqual(r.status, 201);
+      const j = await r.json();
+      assert.strictEqual(j.ok, true);
+      assert(j.metadataUri.includes("/api/metadata/"));
+      assert(j.imageUrl.includes("/api/assets/"));
+      pfMetaUri = j.metadataUri;
+
+      const metaR = await fetch(j.metadataUri);
+      assert.strictEqual(metaR.status, 200);
+      const metaJ = await metaR.json();
+      assert.strictEqual(metaJ.symbol, "VTEST");
+      assert.strictEqual(metaJ.createdOn, "https://pump.fun");
+
+      const imgR = await fetch(j.imageUrl);
+      assert.strictEqual(imgR.status, 200);
+      assert.strictEqual(imgR.headers.get("content-type"), "image/png");
+    });
+
+    await test("POST /api/pumpfun/create-tx validates inputs and builds real unsigned VersionedTransaction live", async () => {
+      const bad = await fetch(`${base}/api/pumpfun/create-tx`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ publicKey: "bad", mint: validMint, name: "Bad", symbol: "BAD", uri: pfMetaUri }),
+      });
+      assert.strictEqual(bad.status, 400);
+
+      const r = await fetch(`${base}/api/pumpfun/create-tx`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          publicKey: validWallet,
+          mint: validMint,
+          name: "Voice Test Coin",
+          symbol: "VTEST",
+          uri: "https://voice-api-e407.onrender.com/health",
+          amount: 0,
+          slippage: 10,
+          priorityFee: 0.0005,
+        }),
+      });
+      assert.strictEqual(r.status, 200);
+      const j = await r.json();
+      assert.strictEqual(j.ok, true);
+      assert.strictEqual(j.provider, "pumpportal-local");
+      assert(j.bytes > 200, "expected serialized VersionedTransaction bytes");
+      const raw = Buffer.from(j.transactionBase64, "base64");
+      assert.strictEqual(raw.length, j.bytes);
+      // Solana VersionedTransaction starts with signature count (2 = creator + mint)
+      assert.strictEqual(raw[0], 2);
+      assert.strictEqual(j.pumpfunUrl, `https://pump.fun/coin/${validMint}`);
+      console.log(`        Live PumpPortal unsigned create-tx verified: ${j.bytes} bytes (0 SOL broadcast)`);
+    });
+
+    await test("POST /api/pumpfun/rpc blocks disallowed methods with 400", async () => {
+      const r = await fetch(`${base}/api/pumpfun/rpc`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ method: "requestAirdrop", params: [validWallet, 1000000000] }),
+      });
+      assert.strictEqual(r.status, 400);
+    });
+
+    await test("POST /api/launches/:id/confirm-launch validates and marks coin live with pump.fun URL", async () => {
+      const bad = await fetch(`${base}/api/launches/${createdId}/confirm-launch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mintAddress: "bad", txSignature: "short", creatorWallet: validWallet }),
+      });
+      assert.strictEqual(bad.status, 400);
+
+      const r = await fetch(`${base}/api/launches/${createdId}/confirm-launch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mintAddress: validMint,
+          txSignature: fakeTxSig,
+          creatorWallet: validWallet,
+          metadataUri: pfMetaUri,
+        }),
+      });
+      assert.strictEqual(r.status, 200);
+      const j = await r.json();
+      assert.strictEqual(j.ok, true);
+      assert.strictEqual(j.launch.status, "live");
+      assert.strictEqual(j.launch.pumpfunUrl, `https://pump.fun/coin/${validMint}`);
+      assert.strictEqual(j.launch.solscanUrl, `https://solscan.io/tx/${fakeTxSig}`);
+    });
+  } finally {
         await stopServer(rlServer);
       }
     });
