@@ -50,7 +50,19 @@ function sanitizeOptionalUrl(value) {
   return "";
 }
 
+// Launch gate: real mainnet Pump.fun launches are only allowed when VOICE_LAUNCH_MODE=live.
+// Anything else (unset, "preview", typos) fails closed to preview.
+function getLaunchMode() {
+  const raw = String(process.env.VOICE_LAUNCH_MODE || "preview").trim().toLowerCase();
+  return raw === "live" ? "live" : "preview";
+}
+
+function areLaunchesEnabled() {
+  return getLaunchMode() === "live";
+}
+
 function getStatus() {
+  const launchesEnabled = areLaunchesEnabled();
   return {
     ok: true,
     provider: "pumpportal-local",
@@ -59,7 +71,11 @@ function getStatus() {
     rpcConfigured: Boolean(process.env.SOLANA_RPC_URL),
     network: "mainnet-beta",
     platformFeeSol: 0,
-    note: "Zero platform fee. Standard Solana network fee, account rent, and optional dev buy apply.",
+    launchMode: getLaunchMode(),
+    launchesEnabled,
+    note: launchesEnabled
+      ? "Zero platform fee. Standard Solana network fee, account rent, and optional dev buy apply."
+      : "Preview mode: real Pump.fun launches open when $VOICE goes live. Zero platform fee.",
   };
 }
 
@@ -439,6 +455,8 @@ async function getTransactionStatus(signature) {
 
 module.exports = {
   ALLOWED_RPC_METHODS,
+  getLaunchMode,
+  areLaunchesEnabled,
   isValidSolanaSignature,
   getStatus,
   pinTokenMetadata,

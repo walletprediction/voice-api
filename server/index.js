@@ -451,12 +451,30 @@ app.get("/api/coins/:id/audio", generalLimiter, (req, res) => {
 });
 
 
+// Launch gate: while $VOICE is not live (VOICE_LAUNCH_MODE !== "live"), every endpoint that
+// pins launch metadata, builds a Pump.fun create transaction, or broadcasts a signed
+// transaction is refused with 403. Draft saving, audio upload/playback, status, balance,
+// and read-only RPC calls stay available.
+const LAUNCHES_CLOSED_BODY = Object.freeze({
+  ok: false,
+  error: "Launches open when $VOICE goes live.",
+  launchMode: "preview",
+  launchesEnabled: false,
+});
+
+function blockIfLaunchesClosed(_req, res, next) {
+  if (!pumpfun.areLaunchesEnabled()) {
+    return res.status(403).json({ ...LAUNCHES_CLOSED_BODY });
+  }
+  return next();
+}
+
 // 7. Pump.fun real mainnet launch endpoints (CORS-free proxy, never touches user private keys)
 app.get("/api/pumpfun/status", generalLimiter, (_req, res) => {
   return res.json(pumpfun.getStatus());
 });
 
-app.post("/api/pumpfun/ipfs", aiLimiter, async (req, res, next) => {
+app.post("/api/pumpfun/ipfs", aiLimiter, blockIfLaunchesClosed, async (req, res, next) => {
   try {
     const body = req.body || {};
     const result = await pumpfun.pinTokenMetadata({
@@ -497,13 +515,16 @@ async function handleBuildCreateTx(req, res, next) {
   }
 }
 
-app.post("/api/pumpfun/create-tx", aiLimiter, handleBuildCreateTx);
-app.post("/api/pumpfun/build-create-tx", aiLimiter, handleBuildCreateTx);
+app.post("/api/pumpfun/create-tx", aiLimiter, blockIfLaunchesClosed, handleBuildCreateTx);
+app.post("/api/pumpfun/build-create-tx", aiLimiter, blockIfLaunchesClosed, handleBuildCreateTx);
 
 app.post("/api/pumpfun/rpc", generalLimiter, async (req, res, next) => {
   try {
     const body = req.body || {};
     const method = String(body.method || "").trim();
+    if (method.toLowerCase() === "sendtransaction" && !pumpfun.areLaunchesEnabled()) {
+      return res.status(403).json({ ...LAUNCHES_CLOSED_BODY });
+    }
     const params = Array.isArray(body.params) ? body.params : [];
     const data = await pumpfun.callSolanaRpc(method, params);
     return res.json(data);
@@ -521,7 +542,7 @@ app.get("/api/pumpfun/balance/:pubkey", generalLimiter, async (req, res, next) =
   }
 });
 
-app.post("/api/pumpfun/send-tx", generalLimiter, async (req, res, next) => {
+app.post("/api/pumpfun/send-tx", generalLimiter, blockIfLaunchesClosed, async (req, res, next) => {
   try {
     const body = req.body || {};
     const result = await pumpfun.sendSignedTransaction(body.signedTransactionBase64, {

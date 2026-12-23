@@ -86,7 +86,7 @@ async function runTests() {
   }
 
   try {
-    server = await startServer({ port, dataDir: tmpDir });
+    server = await startServer({ port, dataDir: tmpDir, extraEnv: { VOICE_LAUNCH_MODE: "preview" } });
 
     await test("GET /health returns service info, persistence, and providers", async () => {
       const r = await fetch(`${base}/health`);
@@ -326,7 +326,7 @@ async function runTests() {
 
     await test("Persistence survives full server restart (launches + metadata)", async () => {
       await stopServer(server);
-      server = await startServer({ port, dataDir: tmpDir });
+      server = await startServer({ port, dataDir: tmpDir, extraEnv: { VOICE_LAUNCH_MODE: "preview" } });
 
       const r1 = await fetch(`${base}/api/launches/${createdId}`);
       assert.strictEqual(r1.status, 200);
@@ -391,11 +391,109 @@ async function runTests() {
       assert.strictEqual(j.provider, "pumpportal-local");
       assert.strictEqual(j.network, "mainnet-beta");
       assert.strictEqual(j.platformFeeSol, 0);
+      assert.strictEqual(j.launchMode, "preview");
+      assert.strictEqual(j.launchesEnabled, false);
+      assert(/Preview mode/.test(j.note), "expected preview note, got: " + j.note);
+    });
+
+    const closedBodyCheck = (j) => {
+      assert.strictEqual(j.ok, false);
+      assert.strictEqual(j.error, "Launches open when $VOICE goes live.");
+      assert.strictEqual(j.launchMode, "preview");
+      assert.strictEqual(j.launchesEnabled, false);
+    };
+    const postJson = (url, body) =>
+      fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+    await test("Preview mode: POST /api/pumpfun/ipfs, create-tx, build-create-tx, send-tx return 403", async () => {
+      const tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+      const txBody = {
+        publicKey: validWallet,
+        mint: validMint,
+        name: "Voice Test Coin",
+        symbol: "VTEST",
+        uri: "https://voice-api-e407.onrender.com/health",
+        amount: 0,
+      };
+      const calls = [
+        ["/api/pumpfun/ipfs", { name: "Voice Test Coin", symbol: "VTEST", imageDataUrl: tinyPng }],
+        ["/api/pumpfun/create-tx", txBody],
+        ["/api/pumpfun/build-create-tx", txBody],
+        ["/api/pumpfun/send-tx", { signedTransactionBase64: Buffer.alloc(200, 1).toString("base64") }],
+      ];
+      for (const [route, body] of calls) {
+        const r = await postJson(base + route, body);
+        assert.strictEqual(r.status, 403, route + " expected 403, got " + r.status);
+        closedBodyCheck(await r.json());
+      }
+    });
+
+    await test("Preview mode: RPC sendTransaction returns 403 (any casing), read-only RPC not blocked", async () => {
+      for (const method of ["sendTransaction", " SENDTRANSACTION ", "SendTransaction"]) {
+        const r = await postJson(base + "/api/pumpfun/rpc", { method, params: ["AAAA"] });
+        assert.strictEqual(r.status, 403, method + " expected 403, got " + r.status);
+        closedBodyCheck(await r.json());
+      }
+      const readCalls = [
+        ["getLatestBlockhash", []],
+        ["getBalance", [validWallet]],
+        ["getAccountInfo", [validWallet]],
+        ["getSignatureStatuses", [[fakeTxSig]]],
+        ["simulateTransaction", [Buffer.alloc(200, 1).toString("base64"), { encoding: "base64" }]],
+      ];
+      for (const [method, params] of readCalls) {
+        const r = await postJson(base + "/api/pumpfun/rpc", { method, params });
+        assert.notStrictEqual(r.status, 403, method + " must not be blocked by preview mode");
+      }
+      const bal = await fetch(base + "/api/pumpfun/balance/" + validWallet);
+      assert.notStrictEqual(bal.status, 403, "balance must not be blocked by preview mode");
+      assert([200, 502].includes(bal.status), "unexpected balance status " + bal.status);
+    });
+
+    await test("Preview mode: draft saving + audio upload/playback still work", async () => {
+      const r = await postJson(base + "/api/launches", {
+        transcript: "preview mode draft coin",
+        name: "Preview Draft",
+        ticker: "PDRAFT",
+      });
+      assert.strictEqual(r.status, 201);
+      const j = await r.json();
+      assert.strictEqual(j.launch.status, "draft");
+      const audio = Buffer.from("RIFFPREVIEWDRAFTAUDIO");
+      const up = await fetch(base + "/api/coins/" + j.launch.id + "/audio", {
+        method: "POST",
+        headers: { "Content-Type": "audio/webm" },
+        body: audio,
+      });
+      assert.strictEqual(up.status, 201, "audio upload status " + up.status);
+      const play = await fetch(base + "/api/coins/" + j.launch.id + "/audio", { headers: { Range: "bytes=0-3" } });
+      assert.strictEqual(play.status, 206, "audio playback status " + play.status);
+      const list = await fetch(base + "/api/launches?limit=30");
+      assert.strictEqual(list.status, 200);
     });
 
     let pfMetaUri = null;
+    const livePort = 3483;
+    const liveBase = "http://127.0.0.1:" + livePort;
+    let liveServer = null;
+    try {
+    liveServer = await startServer({ port: livePort, dataDir: tmpDir, extraEnv: { VOICE_LAUNCH_MODE: " LIVE " } });
+
+    await test("Live mode: GET /api/pumpfun/status reports launchMode live + launchesEnabled true", async () => {
+      const r = await fetch(liveBase + "/api/pumpfun/status");
+      assert.strictEqual(r.status, 200);
+      const j = await r.json();
+      assert.strictEqual(j.launchMode, "live");
+      assert.strictEqual(j.launchesEnabled, true);
+      assert.strictEqual(j.note, "Zero platform fee. Standard Solana network fee, account rent, and optional dev buy apply.");
+    });
+
     await test("POST /api/pumpfun/ipfs validates inputs and pins image + Metaplex metadata", async () => {
-      const bad = await fetch(`${base}/api/pumpfun/ipfs`, {
+      const bad = await fetch(`${liveBase}/api/pumpfun/ipfs`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: "OnlyName" }),
@@ -403,7 +501,7 @@ async function runTests() {
       assert.strictEqual(bad.status, 400);
 
       const tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-      const r = await fetch(`${base}/api/pumpfun/ipfs`, {
+      const r = await fetch(`${liveBase}/api/pumpfun/ipfs`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -435,14 +533,14 @@ async function runTests() {
     });
 
     await test("POST /api/pumpfun/create-tx validates inputs and builds real unsigned VersionedTransaction live", async () => {
-      const bad = await fetch(`${base}/api/pumpfun/create-tx`, {
+      const bad = await fetch(`${liveBase}/api/pumpfun/create-tx`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ publicKey: "bad", mint: validMint, name: "Bad", symbol: "BAD", uri: pfMetaUri }),
       });
       assert.strictEqual(bad.status, 400);
 
-      const r = await fetch(`${base}/api/pumpfun/create-tx`, {
+      const r = await fetch(`${liveBase}/api/pumpfun/create-tx`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -468,6 +566,9 @@ async function runTests() {
       assert.strictEqual(j.pumpfunUrl, `https://pump.fun/coin/${validMint}`);
       console.log(`        Live PumpPortal unsigned create-tx verified: ${j.bytes} bytes (0 SOL broadcast)`);
     });
+    } finally {
+      await stopServer(liveServer);
+    }
 
     await test("POST /api/pumpfun/rpc blocks disallowed methods with 400", async () => {
       const r = await fetch(`${base}/api/pumpfun/rpc`, {
