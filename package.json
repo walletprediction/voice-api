@@ -1,0 +1,17 @@
+{
+  "name": "voice-api",
+  "version": "1.0.0",
+  "description": "Voice ($VOICE) production backend — talk-only Solana coin launchpad API (transcribe, generate kit, vector art, launches persistence, Metaplex metadata & unsigned launch prep).",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node server/test.js"
+  },
+  "dependencies": {
+    "@resvg/resvg-js": "^2.6.2",
+    "express": "^4.21.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

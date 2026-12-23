@@ -1,0 +1,401 @@
+"use strict";
+const assert = require("assert");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawn } = require("child_process");
+
+const SERVER_ENTRY = path.join(__dirname, "index.js");
+
+function pngDimensions(buf) {
+  assert(buf.length > 24, "PNG buffer too small");
+  assert.strictEqual(buf[0], 0x89);
+  assert.strictEqual(buf[1], 0x50);
+  assert.strictEqual(buf[2], 0x4e);
+  assert.strictEqual(buf[3], 0x47);
+  return {
+    width: buf.readUInt32BE(16),
+    height: buf.readUInt32BE(20),
+  };
+}
+
+function startServer({ port, dataDir, extraEnv = {} }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [SERVER_ENTRY], {
+      env: {
+        ...process.env,
+        NODE_ENV: "test",
+        PORT: String(port),
+        DATA_DIR: dataDir,
+        ...extraEnv,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stderr = "";
+    child.stderr.on("data", (d) => { stderr += d.toString(); });
+
+    const deadline = Date.now() + 8000;
+    const poll = async () => {
+      if (child.exitCode !== null) {
+        return reject(new Error(`Server exited early (${child.exitCode}): ${stderr}`));
+      }
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/health`);
+        if (r.ok) return resolve(child);
+      } catch {}
+      if (Date.now() > deadline) {
+        child.kill("SIGKILL");
+        return reject(new Error(`Server failed to start in time: ${stderr}`));
+      }
+      setTimeout(poll, 120);
+    };
+    setTimeout(poll, 120);
+  });
+}
+
+function stopServer(child) {
+  return new Promise((resolve) => {
+    if (!child || child.exitCode !== null) return resolve();
+    child.once("exit", () => resolve());
+    child.kill("SIGTERM");
+    setTimeout(() => {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      resolve();
+    }, 2000);
+  });
+}
+
+async function runTests() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "voice-api-test-"));
+  const port = 3481;
+  const base = `http://127.0.0.1:${port}`;
+  let server = null;
+  let passed = 0;
+  let failed = 0;
+
+  async function test(name, fn) {
+    try {
+      await fn();
+      passed++;
+      console.log(`  PASS  ${name}`);
+    } catch (err) {
+      failed++;
+      console.error(`  FAIL  ${name}: ${err.message}`);
+    }
+  }
+
+  try {
+    server = await startServer({ port, dataDir: tmpDir });
+
+    await test("GET /health returns service info, persistence, and providers", async () => {
+      const r = await fetch(`${base}/health`);
+      assert.strictEqual(r.status, 200);
+      const j = await r.json();
+      assert.strictEqual(j.ok, true);
+      assert.strictEqual(j.service, "voice-api");
+      assert(["sqlite", "json-atomic"].includes(j.persistence));
+      assert(typeof j.uptime === "number");
+      assert(typeof j.aiProvider === "string" && j.aiProvider.length > 0);
+    });
+
+    await test("CORS allows https://sayvoice.fun and handles OPTIONS preflight", async () => {
+      const r = await fetch(`${base}/api/launches`, {
+        method: "OPTIONS",
+        headers: { Origin: "https://sayvoice.fun" },
+      });
+      assert.strictEqual(r.status, 204);
+      assert.strictEqual(r.headers.get("access-control-allow-origin"), "https://sayvoice.fun");
+    });
+
+    await test("POST /api/transcribe accepts client Web Speech transcript", async () => {
+      const r = await fetch(`${base}/api/transcribe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transcript: "my friend Nexus, the cheese teeth ass boy.", durationSec: 3.4 }),
+      });
+      assert.strictEqual(r.status, 200);
+      const j = await r.json();
+      assert.strictEqual(j.ok, true);
+      assert.strictEqual(j.transcript, "my friend Nexus, the cheese teeth ass boy.");
+      assert(j.audioSha256.startsWith("sha256:"));
+    });
+
+    await test("POST /api/transcribe accepts multipart/form-data audio + transcript", async () => {
+      const boundary = "----VoiceTestBoundary77";
+      const body = [
+        `--${boundary}\r\nContent-Disposition: form-data; name="transcript"\r\n\r\nLaunch Cheese Teeth\r\n`,
+        `--${boundary}\r\nContent-Disposition: form-data; name="audio"; filename="pitch.webm"\r\nContent-Type: audio/webm\r\n\r\nFAKEWEBMBYTES1234\r\n`,
+        `--${boundary}--\r\n`,
+      ].join("");
+      const r = await fetch(`${base}/api/transcribe`, {
+        method: "POST",
+        headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+        body,
+      });
+      assert.strictEqual(r.status, 200);
+      const j = await r.json();
+      assert.strictEqual(j.ok, true);
+      assert.strictEqual(j.transcript, "Launch Cheese Teeth");
+      assert(j.bytes > 0);
+    });
+
+    await test("POST /api/transcribe handles audio-only gracefully without server STT key", async () => {
+      const r = await fetch(`${base}/api/transcribe`, {
+        method: "POST",
+        headers: { "Content-Type": "audio/webm" },
+        body: Buffer.from("RIFF0000WEBMFAKE"),
+      });
+      assert.strictEqual(r.status, 200);
+      const j = await r.json();
+      assert(typeof j.audioSha256 === "string");
+      assert(j.ok === true || j.needsClientTranscript === true);
+    });
+
+    await test("POST /api/transcribe rejects empty payload with 400", async () => {
+      const r = await fetch(`${base}/api/transcribe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.strictEqual(r.status, 400);
+    });
+
+    let nexusKit = null;
+    await test("POST /api/generate handles Nexus live pitch (Pollinations/LLM or fallback)", async () => {
+      const r = await fetch(`${base}/api/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transcript: "my friend Nexus, the cheese teeth ass boy." }),
+      });
+      assert.strictEqual(r.status, 200);
+      const j = await r.json();
+      nexusKit = j;
+      assert.strictEqual(j.ok, true);
+      assert(j.name && j.name.length >= 2, "missing name");
+      assert(j.ticker && /^[A-Z0-9]{2,8}$/.test(j.ticker), "bad ticker: " + j.ticker);
+      assert(j.handle && j.handle.startsWith("@"), "bad handle");
+      assert(j.bio && j.bio.length >= 15, "bio too short");
+      assert(j.launchPost && j.launchPost.length >= 20, "launchPost too short");
+      assert(j.visualPrompt && j.visualPrompt.length >= 15, "missing visualPrompt");
+      assert(j.metadataJson && j.metadataJson.symbol === j.ticker, "bad metadataJson");
+      assert(/^#[0-9a-fA-F]{6}$/.test(j.themeAccent), "bad themeAccent");
+      console.log(`        Nexus live kit (${j.provider}): ${j.name} ($${j.ticker}) ${j.handle} | ${j.bio}`);
+    });
+
+    await test("POST /api/generate deterministic fallback nails Nexus pitch", async () => {
+      const r = await fetch(`${base}/api/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transcript: "my friend Nexus, the cheese teeth ass boy.", skipRemote: true }),
+      });
+      assert.strictEqual(r.status, 200);
+      const j = await r.json();
+      assert.strictEqual(j.provider, "deterministic");
+      assert.strictEqual(j.name, "Nexus");
+      assert.strictEqual(j.ticker, "NEXUS");
+      assert.strictEqual(j.handle, "@nexusfun");
+      assert(j.bio.toLowerCase().includes("cheese teeth"));
+      assert(j.launchPost.includes("$NEXUS"));
+    });
+
+    await test("POST /api/generate rejects empty transcript with 400", async () => {
+      const r = await fetch(`${base}/api/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transcript: "   " }),
+      });
+      assert.strictEqual(r.status, 400);
+    });
+
+    let artResult = null;
+    await test("POST /api/art generates real 512x512 PFP PNG & 1200x360 X banner PNG", async () => {
+      const r = await fetch(`${base}/api/art`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: nexusKit?.name || "Nexus",
+          ticker: nexusKit?.ticker || "NEXUS",
+          handle: nexusKit?.handle || "@nexusfun",
+          visualPrompt: nexusKit?.visualPrompt || "Cheese teeth mascot",
+          themeAccent: nexusKit?.themeAccent || "#F59E0B",
+          seed: 42,
+        }),
+      });
+      assert.strictEqual(r.status, 200);
+      const j = await r.json();
+      artResult = j;
+      assert.strictEqual(j.ok, true);
+      assert(j.pfpDataUrl.startsWith("data:image/png;base64,"));
+      assert(j.bannerDataUrl.startsWith("data:image/png;base64,"));
+
+      const pfpResp = await fetch(`${base}${j.pfpUrl}`);
+      assert.strictEqual(pfpResp.status, 200);
+      assert.strictEqual(pfpResp.headers.get("content-type"), "image/png");
+      const pfpDims = pngDimensions(Buffer.from(await pfpResp.arrayBuffer()));
+      assert.deepStrictEqual(pfpDims, { width: 512, height: 512 });
+
+      const banResp = await fetch(`${base}${j.bannerUrl}`);
+      assert.strictEqual(banResp.status, 200);
+      const banDims = pngDimensions(Buffer.from(await banResp.arrayBuffer()));
+      assert.deepStrictEqual(banDims, { width: 1200, height: 360 });
+    });
+
+    let createdId = null;
+    const validWallet = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
+    const validMint = "So11111111111111111111111111111111111111112";
+    const fakeTxSig = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
+
+    await test("POST /api/launches + GET /api/launches/:id + PATCH /api/launches/:id", async () => {
+      const createResp = await fetch(`${base}/api/launches`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: nexusKit?.name || "Nexus",
+          ticker: nexusKit?.ticker || "NEXUS",
+          handle: nexusKit?.handle || "@nexusfun",
+          bio: nexusKit?.bio || "Cheese teeth legend",
+          launchPost: nexusKit?.launchPost || "Spoke $NEXUS live",
+          transcript: "my friend Nexus, the cheese teeth ass boy.",
+          pfpUrl: artResult?.pfpUrl,
+          bannerUrl: artResult?.bannerUrl,
+          walletPubkey: validWallet,
+        }),
+      });
+      assert.strictEqual(createResp.status, 201);
+      const created = await createResp.json();
+      createdId = created.launch.id;
+      assert.strictEqual(created.launch.status, "draft");
+
+      const patchResp = await fetch(`${base}/api/launches/${createdId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mintAddress: validMint,
+          txSignature: fakeTxSig,
+        }),
+      });
+      assert.strictEqual(patchResp.status, 200);
+      const patched = await patchResp.json();
+      assert.strictEqual(patched.launch.status, "launched");
+      assert.strictEqual(patched.launch.mintAddress, validMint);
+      assert.strictEqual(patched.launch.txSignature, fakeTxSig);
+    });
+
+    await test("POST /api/launch/prepare rejects invalid Solana pubkey with 400", async () => {
+      const r = await fetch(`${base}/api/launch/prepare`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ walletPubkey: "not-a-valid-pubkey", name: "Nexus", ticker: "NEXUS" }),
+      });
+      assert.strictEqual(r.status, 400);
+    });
+
+    let metadataId = null;
+    await test("POST /api/launch/prepare pins Metaplex JSON & returns unsigned tx plan", async () => {
+      const r = await fetch(`${base}/api/launch/prepare`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          launchId: createdId,
+          walletPubkey: validWallet,
+          name: nexusKit?.name || "Nexus",
+          ticker: nexusKit?.ticker || "NEXUS",
+          handle: nexusKit?.handle || "@nexusfun",
+          bio: nexusKit?.bio || "Cheese teeth legend",
+          imageUrl: artResult?.pfpUrl,
+          creatorBuySol: 0.25,
+        }),
+      });
+      assert.strictEqual(r.status, 201);
+      const j = await r.json();
+      metadataId = j.metadataId;
+      assert.strictEqual(j.ok, true);
+      assert(j.metadataUri.endsWith(`/api/metadata/${metadataId}.json`));
+      assert.strictEqual(j.transactionPlan.privateKeyTouchedServerSide, false);
+      assert.strictEqual(j.pumpPortalRequest.action, "create");
+      assert.strictEqual(j.pumpPortalRequest.amount, 0.25);
+
+      const metaResp = await fetch(`${base}/api/metadata/${metadataId}.json`);
+      assert.strictEqual(metaResp.status, 200);
+      const meta = await metaResp.json();
+      assert.strictEqual(meta.symbol, nexusKit?.ticker || "NEXUS");
+      assert.strictEqual(meta.external_url, "https://sayvoice.fun");
+      assert(Array.isArray(meta.attributes) && meta.attributes.length >= 2);
+    });
+
+    await test("Persistence survives full server restart (launches + metadata)", async () => {
+      await stopServer(server);
+      server = await startServer({ port, dataDir: tmpDir });
+
+      const r1 = await fetch(`${base}/api/launches/${createdId}`);
+      assert.strictEqual(r1.status, 200);
+      const j1 = await r1.json();
+      assert.strictEqual(j1.launch.id, createdId);
+      assert.strictEqual(j1.launch.status, "launched");
+      assert.strictEqual(j1.launch.mintAddress, validMint);
+
+      const r2 = await fetch(`${base}/api/metadata/${metadataId}.json`);
+      assert.strictEqual(r2.status, 200);
+      const j2 = await r2.json();
+      assert.strictEqual(j2.external_url, "https://sayvoice.fun");
+    });
+
+    await test("POST/GET /api/coins/:id/audio uploads and Range-streams audio", async () => {
+      const sample = Buffer.from("0123456789ABCDEF");
+      const up = await fetch(`${base}/api/coins/${createdId}/audio`, {
+        method: "POST",
+        headers: { "Content-Type": "audio/webm" },
+        body: sample,
+      });
+      assert.strictEqual(up.status, 201);
+
+      const dl = await fetch(`${base}/api/coins/${createdId}/audio`, {
+        headers: { Range: "bytes=0-3" },
+      });
+      assert.strictEqual(dl.status, 206);
+      const slice = Buffer.from(await dl.arrayBuffer()).toString();
+      assert.strictEqual(slice, "0123");
+    });
+
+    await test("Unknown /api/* route returns 404 JSON", async () => {
+      const r = await fetch(`${base}/api/does-not-exist`);
+      assert.strictEqual(r.status, 404);
+      const j = await r.json();
+      assert.strictEqual(j.ok, false);
+    });
+
+    await test("Per-IP token-bucket rate limiter returns 429 + Retry-After", async () => {
+      const rlPort = 3482;
+      const rlServer = await startServer({
+        port: rlPort,
+        dataDir: tmpDir,
+        extraEnv: { RATE_LIMIT_MAX: "2" },
+      });
+      try {
+        const statuses = [];
+        for (let i = 0; i < 4; i++) {
+          const r = await fetch(`http://127.0.0.1:${rlPort}/api/stats`);
+          statuses.push(r.status);
+          if (r.status === 429) {
+            assert(r.headers.get("retry-after"), "missing Retry-After header");
+          }
+        }
+        assert(statuses.includes(429), "expected 429 in " + JSON.stringify(statuses));
+      } finally {
+        await stopServer(rlServer);
+      }
+    });
+  } finally {
+    await stopServer(server);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  console.log(`\n=== VOICE API TEST SUMMARY: ${passed} passed, ${failed} failed ===`);
+  if (failed > 0) process.exit(1);
+}
+
+runTests().catch((err) => {
+  console.error("Fatal test error:", err);
+  process.exit(1);
+});

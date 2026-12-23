@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: voice-api
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npm install --omit=dev
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
+      - key: VOICE_LAUNCH_MODE
+        value: preview
+      - key: DATA_DIR
+        value: /tmp/voice-data
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        value: https://sayvoice.fun,https://www.sayvoice.fun
+    # Upgrade to Starter plan to attach a persistent disk at /var/data and set DATA_DIR=/var/data:
+    # disk:
+    #   name: voice-data
+    #   mountPath: /var/data
+    #   sizeGB: 1
